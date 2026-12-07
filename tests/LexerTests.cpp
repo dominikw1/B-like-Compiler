@@ -32,3 +32,11 @@ TEST(LexerTests, LexerHandlesComments) {
     Token correctIf{"if", TokenType::If};
     ASSERT_TRUE(correctIf == scanned.at(1));
 }
+
+TEST(LexerTests, LexerHandlesCRLFAndLongWhitespace) {
+    std::string input = "if\r\n" + std::string(100000, ' ') + "else";
+    auto scanned = scan(input);
+    ASSERT_EQ(scanned.size(), 2u);
+    ASSERT_EQ(scanned.at(0).type, TokenType::If);
+    ASSERT_EQ(scanned.at(1).type, TokenType::Else);
+}

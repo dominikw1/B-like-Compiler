@@ -133,7 +133,7 @@ struct Statement : Expression {
 struct ExpressionStatement : Statement {
     Node expression;
     ExpressionStatement(Node expr) : expression{std::move(expr)} {}
-    std::string sExpression() const override { return std::format("{}", expression->sExpression()); }
+    std::string sExpression() const override { return expression ? std::format("{}", expression->sExpression()) : ""; }
     std::string toString() const override {
         if (expression)
             return std::format("Statement: \n\t{}", expression->toString());
@@ -143,7 +143,7 @@ struct ExpressionStatement : Statement {
     void doAnalysis(SymbolScope& scope, std::uint32_t depth) override;
 
     bool anyOf(std::function<bool(const Expression*)>& pred) const override {
-        return pred(this) || expression->anyOf(pred);
+        return pred(this) || (expression && expression->anyOf(pred));
     }
 };
 

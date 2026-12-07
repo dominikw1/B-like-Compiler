@@ -38,7 +38,7 @@ constexpr std::optional<std::string_view> tryParseExactMatch(auto& curr, auto en
         }
     }
     // identifier: [a-zA-Z_][a-zA-Z0-9_]*"
-    if (helper == end || (!isalnum(*helper) && !(*helper == '_'))) {
+    if (helper == end || (!std::isalnum(static_cast<unsigned char>(*helper)) && !(*helper == '_'))) {
         curr = helper;
         return match;
     }
@@ -63,10 +63,10 @@ constexpr std::optional<Token> tryParseKeyword(auto& curr, auto end) {
 
 constexpr std::optional<Token> tryParseIdentifier(auto& curr, auto end) {
     auto it = curr;
-    if (!std::isalpha(*it) && *it != '_')
+    if (!std::isalpha(static_cast<unsigned char>(*it)) && *it != '_')
         return {};
     ++it;
-    while (it != end && (std::isalnum(*it) || *it == '_')) {
+    while (it != end && (std::isalnum(static_cast<unsigned char>(*it)) || *it == '_')) {
         ++it;
     }
     Token ret{std::string_view{curr, it}, TokenType::Identifier};
@@ -82,6 +82,22 @@ constexpr std::string_view incrementCurr(auto& currIt, std::size_t len) {
 }
 
 constexpr std::optional<Token> lexNextToken(auto& curr, auto end) {
+    while (curr != end) {
+        if (*curr == ' ' || *curr == '\t' || *curr == '\n' || *curr == '\r' || *curr == '\v' || *curr == '\f') {
+            ++curr;
+            continue;
+        }
+        if (*curr == '/' && isNextChar(curr, end, '/')) {
+            while (curr != end && *curr != '\n') {
+                ++curr;
+            }
+            if (curr != end) {
+                ++curr;
+            }
+            continue;
+        }
+        break;
+    }
     if (curr == end)
         return {};
     if (isNumber(*curr)) {
@@ -89,28 +105,13 @@ constexpr std::optional<Token> lexNextToken(auto& curr, auto end) {
     }
 
     switch (*curr) {
-    case ' ':
-    case '\t':
-    case '\n':
-        return lexNextToken(++curr, end);
     case '+':
         return Token{incrementCurr(curr, 1), TokenType::Plus};
     case '-':
         return Token{incrementCurr(curr, 1), TokenType::Minus};
     case ',':
         return Token{incrementCurr(curr, 1), TokenType::Comma};
-        //  case '.':
-        //    return Token{incrementCurr(curr, 1), TokenType::Dot};
     case '/':
-        if (isNextChar(curr, end, '/')) {
-            while (curr != end && *curr != '\n') {
-                ++curr;
-            }
-            if (curr == end) {
-                return std::nullopt;
-            }
-            return lexNextToken(++curr, end);
-        }
         return Token{incrementCurr(curr, 1), TokenType::Slash};
     case '*':
         return Token{incrementCurr(curr, 1), TokenType::Star};

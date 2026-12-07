@@ -6,11 +6,14 @@
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Type.h"
+#include <cmath>
+#include <cstdlib>
 #include <format>
 namespace {
 
 class ASMPrinter {
     llvm::DenseMap<llvm::BasicBlock*, uint64_t> labelMap;
+    uint64_t nextLabelId = 0;
     llvm::DenseMap<llvm::Function*, uint64_t> stackSize;
 
     constexpr static const std::array<std::string, 16> regNames{
@@ -36,7 +39,7 @@ class ASMPrinter {
             throw std::runtime_error("Unsupported register size");
         }(size);
         assert(index < 16);
-        if (index <= 8)
+        if (index < 8)
             return prefix + regNames[index];
         else {
             switch (size) {
@@ -51,7 +54,8 @@ class ASMPrinter {
         }
     }
 
-    constexpr static auto specialInstructions = {"R_SETcc8r", "Jcc", "R_CALL","R_ADJCALLSTACKDOWN","R_ADJCALLSTACKUP"};
+    constexpr static auto specialInstructions = {"R_SETcc8r",        "Jcc",       "R_CALL",    "R_ADJCALLSTACKDOWN",
+                                                 "R_ADJCALLSTACKUP", "R_SHL64rr", "R_SHR64rr", "R_SAR64rr"};
 
     std::string handleSpecialInst(llvm::StringRef instrName, llvm::CallInst* call) {
         if (instrName == "R_SETcc8r") {
@@ -103,22 +107,27 @@ class ASMPrinter {
         }
 
         if (instrName == "R_CALL") {
-            // just throw everything on the stack that is not preserved across calls
-            std::string preamble = std::format("\tpush rcx\n\tpush rdx\n\tpush rsi\n\tpush rdi\n\tpush "
-                                               "r8\n\tpush r9\n\tpush r10\n\tpush r11\n");
-            // param passing has already happened?
-            std::string callInst =
-                std::format("\tcall {}\n", llvm::cast<llvm::Function>(call->getArgOperand(0))->getName().str());
-            // restore
-            std::string epilogue = std::format("\tpop r11\n\tpop r10\n\tpop r9\n\tpop r8\n\tpop rdi\n\tpop "
-                                               "rdi\n\tpop rsi\n\tpop rdx");
-            return preamble + callInst + epilogue;
+            return std::format("\tcall {}", llvm::cast<llvm::Function>(call->getArgOperand(0))->getName().str());
         }
-        if(instrName == "R_ADJCALLSTACKUP") {
-            return std::format("\tadd rsp, {}", cast<llvm::ConstantInt>(call->getArgOperand(0))->getSExtValue());
+        if (instrName == "R_ADJCALLSTACKUP") {
+            auto rawSize = cast<llvm::ConstantInt>(call->getArgOperand(0))->getSExtValue();
+            if (rawSize == 0)
+                return "";
+            auto alignedSize = ((rawSize + 15) / 16) * 16;
+            return std::format("\tadd rsp, {}", alignedSize);
         }
-        if(instrName == "R_ADJCALLSTACKDOWN") {
-            return std::format("\tsub rsp, {}", cast<llvm::ConstantInt>(call->getArgOperand(0))->getSExtValue());
+        if (instrName == "R_ADJCALLSTACKDOWN") {
+            auto rawSize = cast<llvm::ConstantInt>(call->getArgOperand(0))->getSExtValue();
+            if (rawSize == 0)
+                return "";
+            auto alignedSize = ((rawSize + 15) / 16) * 16;
+            return std::format("\tsub rsp, {}", alignedSize);
+        }
+        if (instrName == "R_SHL64rr" || instrName == "R_SHR64rr" || instrName == "R_SAR64rr") {
+            std::string_view mnem = (instrName == "R_SHL64rr") ? "shl" : (instrName == "R_SHR64rr") ? "shr" : "sar";
+            auto reg = turnRegisterIndexIntoString(RegisterSize::S_64,
+                                                   cast<llvm::ConstantInt>(call->getArgOperand(0))->getSExtValue());
+            return std::format("\t{} {}, cl", mnem, reg);
         }
 
         throw std::runtime_error("Unknown special instruction");
@@ -149,22 +158,37 @@ class ASMPrinter {
             case ArgumentType::Immediate:
                 instr += " " + std::to_string(cast<llvm::ConstantInt>(call->getArgOperand(argI))->getSExtValue());
                 break;
-            case ArgumentType::Memeory:
-                //[base register + constant offset + offset register * constant size]
+            case ArgumentType::Memeory: {
+                //[base register + constant size * offset register + constant offset]
+                auto baseReg = cast<llvm::ConstantInt>(call->getArgOperand(argI++))->getSExtValue();
+                auto scale = cast<llvm::ConstantInt>(call->getArgOperand(argI++))->getSExtValue();
+                auto idxReg = cast<llvm::ConstantInt>(call->getArgOperand(argI++))->getSExtValue();
+                auto disp = cast<llvm::ConstantInt>(call->getArgOperand(argI))->getSExtValue();
 
-                instr += " [" + turnRegisterIndexIntoString(
-                                    config.args[i].regSize,
-                                    cast<llvm::ConstantInt>(call->getArgOperand(argI++))->getSExtValue());
-                instr += " + " + std::to_string(cast<llvm::ConstantInt>(call->getArgOperand(argI++))->getSExtValue());
-                instr += " * " + turnRegisterIndexIntoString(
-                                     config.args[i].regSize,
-                                     cast<llvm::ConstantInt>(call->getArgOperand(argI++))->getSExtValue());
-                if (cast<llvm::ConstantInt>(call->getArgOperand(argI))->getSExtValue() != 0) {
-                    instr +=
-                        ((cast<llvm::ConstantInt>(call->getArgOperand(argI))->getSExtValue() > 0) ? " + " : " - ") +
-                        std::to_string(abs(cast<llvm::ConstantInt>(call->getArgOperand(argI))->getSExtValue()));
+                instr += " [";
+                bool hasTerm = false;
+                if (baseReg < 16) {
+                    instr += turnRegisterIndexIntoString(RegisterSize::S_64, baseReg);
+                    hasTerm = true;
+                }
+                if (idxReg < 16) {
+                    if (hasTerm)
+                        instr += " + ";
+                    instr += std::to_string(scale) + " * " + turnRegisterIndexIntoString(RegisterSize::S_64, idxReg);
+                    hasTerm = true;
+                }
+                if (disp != 0 || !hasTerm) {
+                    if (!hasTerm) {
+                        instr += std::to_string(disp);
+                    } else if (disp > 0) {
+                        instr += " + " + std::to_string(disp);
+                    } else {
+                        instr += " - " + std::to_string(std::abs(disp));
+                    }
                 }
                 instr += "] ";
+                break;
+            }
             }
         }
 
@@ -195,33 +219,21 @@ class ASMPrinter {
                     blockString += "\tpush rbp\n";
                     blockString += "\tmov rbp, rsp\n";
                     assert(llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0)));
-                    blockString += std::format("\tsub rsp, {}\n",
-                                               llvm::cast<llvm::ConstantInt>(call->getArgOperand(0))->getSExtValue());
-                    stackSize[block.getParent()] =
-                        llvm::cast<llvm::ConstantInt>(call->getArgOperand(0))->getSExtValue();
-                    if (block.getParent()->getName() == "main")
-                        continue;
-
-                    blockString += "\tpush rbp\n";
-                    blockString += "\tpush r12\n";
+                    auto frameSize = llvm::cast<llvm::ConstantInt>(call->getArgOperand(0))->getSExtValue();
+                    blockString += std::format("\tsub rsp, {}\n", frameSize);
+                    stackSize[block.getParent()] = frameSize;
+                    blockString += "\tpush rbx\n";
                     blockString += "\tpush r13\n";
                     blockString += "\tpush r14\n";
                     blockString += "\tpush r15\n";
                     continue;
                 }
                 if (call->getCalledFunction()->getName() == "R_FRAME_DESTROY") {
-                    if (block.getParent()->getName() == "main") {
-                        blockString += "\tleave\n";
-                        continue;
-                    }
                     blockString += "\tpop r15\n";
                     blockString += "\tpop r14\n";
                     blockString += "\tpop r13\n";
-                    blockString += "\tpop r12\n";
-                    blockString += "\tpop rbp\n";
-
+                    blockString += "\tpop rbx\n";
                     blockString += "\tleave\n";
-                    blockString += "\tret\n";
                     continue;
                 }
 
@@ -237,7 +249,7 @@ class ASMPrinter {
         if (function.isDeclaration())
             return "";
         for (auto& bb : function) {
-            labelMap[&bb] = labelMap.size();
+            labelMap[&bb] = nextLabelId++;
         }
 
         std::string_view funcName = function.getName();

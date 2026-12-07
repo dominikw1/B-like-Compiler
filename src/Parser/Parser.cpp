@@ -8,6 +8,7 @@ using namespace AST;
 
 enum Precedence : unsigned int {
     PREC_NONE,
+    PREC_COMMA,
     PREC_ASSIGNMENT,
     PREC_LOGIC_OR,
     PREC_LOGIC_AND,
@@ -55,7 +56,7 @@ Token Parser::consumeTokenOfType(TokenType type) {
     auto nextToken = consumeNextToken();
     if (!nextToken || nextToken->type != type) {
         throw std::runtime_error("Expected token of type " + std::string(tokenTypeToString(type)) + ", found token " +
-                                 nextToken->toString());
+                                 (nextToken ? nextToken->toString() : "EOF"));
     }
     return *nextToken;
 }
@@ -69,19 +70,41 @@ bool Parser::isNextTokenOfType(TokenType type) {
 
 [[nodiscard]]
 static Node parseValue(Parser& parser, Token consumed) {
-    std::int64_t result;
-    auto [ptr, ec] = std::from_chars(consumed.lexeme.data(), consumed.lexeme.data() + consumed.lexeme.size(), result);
-    return std::make_unique<Value>(result);
+    std::uint64_t result = 0;
+    const char* begin = consumed.lexeme.data();
+    const char* end = begin + consumed.lexeme.size();
+    auto [ptr, ec] = std::from_chars(begin, end, result);
+    if (ec != std::errc{} || ptr != end) {
+        throw std::runtime_error("Integer literal out of range: " + std::string(consumed.lexeme));
+    }
+    return std::make_unique<Value>(static_cast<std::int64_t>(result));
 }
 
 [[nodiscard]]
 static Node parseParenGroup(Parser& parser, Token consumed) {
     auto lookahead = parser.lookaheadToken(0);
     if (lookahead && lookahead->type == TokenType::Right_Parenthesis) {
-        parser.consumeTokenOfType(TokenType::Right_Parenthesis);
-        return std::make_unique<Parenthesised>(std::nullopt); // empty paren group - valid expr
+        throw std::runtime_error("Empty parenthesised expression");
     }
     auto expr = parser.parseExpression();
+    if (!expr) {
+        throw std::runtime_error("Failed to parse parenthesised expression");
+    }
+    parser.consumeTokenOfType(TokenType::Right_Parenthesis);
+    return std::make_unique<Parenthesised>(std::move(expr));
+}
+
+[[nodiscard]]
+static Node parseArgList(Parser& parser, Token consumed) {
+    auto lookahead = parser.lookaheadToken(0);
+    if (lookahead && lookahead->type == TokenType::Right_Parenthesis) {
+        parser.consumeTokenOfType(TokenType::Right_Parenthesis);
+        return std::make_unique<Parenthesised>(std::nullopt);
+    }
+    auto expr = parser.parseExprWithPrecedence(Precedence::PREC_COMMA);
+    if (!expr) {
+        throw std::runtime_error("Failed to parse argument list");
+    }
     parser.consumeTokenOfType(TokenType::Right_Parenthesis);
     return std::make_unique<Parenthesised>(std::move(expr));
 }
@@ -143,8 +166,7 @@ static Node parseAssignment(Parser& parser, Token consumed) {
 
 [[nodiscard]]
 static Node parseAssignment(Parser& parser, Node prev, Token consumed, std::uint32_t prec) {
-    // std::cout << "in correct method" << std::endl;
-    auto right = parser.parseExpression();
+    auto right = parser.parseExprWithPrecedence(prec);
     if (!right) {
         throw std::runtime_error("Failed to parse right side of assignment");
     }
@@ -161,7 +183,7 @@ static Node parseScope(Parser& parser, Token consumed) {
 
 [[nodiscard]]
 static Node parseFunctionCall(Parser& parser, Node prev, Token consumed, std::uint32_t _prec) {
-    auto args = parseParenGroup(parser, std::move(consumed));
+    auto args = parseArgList(parser, std::move(consumed));
     return std::make_unique<FunctionCall>(std::move(prev), args ? std::optional{std::move(args)} : std::nullopt);
 }
 
@@ -181,7 +203,11 @@ static Node parseIf(Parser& parser, Token consumed) {
     auto elseBranch = [&parser]() -> std::optional<Node> {
         if (parser.isNextTokenOfType(TokenType::Else)) {
             parser.consumeTokenOfType(TokenType::Else);
-            return std::optional(parser.parseStatement());
+            auto stmt = parser.parseStatement();
+            if (!stmt) {
+                throw std::runtime_error("Failed to parse else branch of if");
+            }
+            return stmt;
         }
         return std::nullopt;
     }();
@@ -209,6 +235,14 @@ static Node parseArrayIndexing(Parser& parser, Node prev, Token _consumed, std::
     auto index = parser.parseExpression(); // not using prec cause otherwise nothing will be found
     if (!index) {
         throw std::runtime_error("No index supplied for array indexing");
+    }
+    if (parser.isNextTokenOfType(TokenType::Sizespec)) {
+        auto ssTok = parser.consumeTokenOfType(TokenType::Sizespec);
+        auto sizeExpr = parser.parseExprWithPrecedence(PREC_UNARY_OP);
+        if (!sizeExpr) {
+            throw std::runtime_error("No size supplied for sizespec");
+        }
+        index = std::make_unique<BinaryOperator>(ssTok.type, std::move(index.value()), std::move(sizeExpr.value()));
     }
     parser.consumeTokenOfType(TokenType::Right_Bracket);
     return std::make_unique<ArrayIndexing>(std::move(prev), std::move(index.value()));
@@ -293,7 +327,7 @@ Node Parser::parseFunction() {
     if (tokens.size() == 0)
         return nullptr;
     auto name = parseIdentifier(*this, consumeTokenOfType(TokenType::Identifier));
-    auto argList = parseParenGroup(*this, consumeTokenOfType(TokenType::Left_Parenthesis));
+    auto argList = parseArgList(*this, consumeTokenOfType(TokenType::Left_Parenthesis));
     consumeTokenOfType(TokenType::Left_Brace);
     auto statements = parseStatements();
     consumeTokenOfType(TokenType::Right_Brace);
@@ -338,7 +372,7 @@ void registerAllSubParsers() {
 
     subParsers[TokenType::Exclamation_Mark] = {&parsePrefixOperator, nullptr, Precedence::PREC_NONE,
                                                Associativity::None};
-    subParsers[TokenType::Sizespec] = {nullptr, &parseBinaryOperator, PREC_ASSIGNMENT, Associativity::None};
+    subParsers[TokenType::Sizespec] = {nullptr, nullptr, PREC_NONE, Associativity::None};
 
     subParsers[TokenType::Tilde] = {&parsePrefixOperator, nullptr, Precedence::PREC_NONE, Associativity::None};
     subParsers[TokenType::And_Bit] = {&parsePrefixOperator, &parseBinaryOperator, Precedence::PREC_LOGIC_BIT_AND,
@@ -377,7 +411,7 @@ void registerAllSubParsers() {
     subParsers[TokenType::Auto] = {&parseAssignment, nullptr, PREC_NONE, Associativity::None};
     subParsers[TokenType::While] = {&parseWhile, nullptr, PREC_NONE, Associativity::None};
     subParsers[TokenType::Return] = {&parseReturn, nullptr, PREC_NONE, Associativity::None};
-    subParsers[TokenType::Comma] = {nullptr, &parseCommaList, PREC_ASSIGNMENT, Associativity::Right};
+    subParsers[TokenType::Comma] = {nullptr, &parseCommaList, PREC_COMMA, Associativity::Right};
 }
 
 ::AST::AST Parser::parse() {

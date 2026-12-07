@@ -41,18 +41,19 @@ struct RemoveNOOPS : llvm::PassInfoMixin<RemoveNOOPS> {
 
 struct ConstantFolding : llvm::PassInfoMixin<ConstantFolding> {
     void doConstantFolding(llvm::Instruction* instr) {
-        auto is_const = [](llvm::Instruction& instr) {
-            return std::all_of(instr.op_begin(), instr.op_end(),
-                               [](llvm::Value* v) { return dyn_cast<llvm::Constant>(v); });
+        auto is_const_int = [](llvm::Instruction& inst) {
+            return inst.getNumOperands() > 0 &&
+                   std::all_of(inst.op_begin(), inst.op_end(),
+                               [](llvm::Value* v) { return llvm::isa<llvm::ConstantInt>(v); });
         };
-        if (!is_const(*instr))
+        if (!is_const_int(*instr))
             return;
         auto* valToReplace = [instr]() -> llvm::Value* {
             switch (instr->getOpcode()) {
             case llvm::Instruction::Add:
-                return llvm::ConstantInt::get(llvm::Type::getInt64Ty(instr->getContext()),
-                                              cast<llvm::ConstantInt>(instr->getOperand(0))->getZExtValue() +
-                                                  cast<llvm::ConstantInt>(instr->getOperand(1))->getZExtValue());
+                return llvm::ConstantInt::get(instr->getType(),
+                                              llvm::cast<llvm::ConstantInt>(instr->getOperand(0))->getZExtValue() +
+                                                  llvm::cast<llvm::ConstantInt>(instr->getOperand(1))->getZExtValue());
             default:
                 return nullptr;
             }
@@ -61,19 +62,13 @@ struct ConstantFolding : llvm::PassInfoMixin<ConstantFolding> {
             return;
         instr->replaceAllUsesWith(valToReplace);
         instr->eraseFromParent();
-
-        for (auto& use : valToReplace->uses()) {
-            if (auto* useInstr = dyn_cast<llvm::Instruction>(use))
-                doConstantFolding(useInstr);
-        }
     }
 
     void foldConstants(llvm::Function& func, llvm::FunctionAnalysisManager& FAM) {
         llvm::DominatorTree* DT = &FAM.getResult<llvm::DominatorTreeAnalysis>(func);
-        for (llvm::DomTreeNodeBase<llvm::BasicBlock>* node : llvm::post_order(DT)) {
+        for (llvm::DomTreeNodeBase<llvm::BasicBlock>* node : llvm::depth_first(DT)) {
             llvm::BasicBlock* bb = node->getBlock();
-            auto rinst = llvm::make_range(bb->rbegin(), bb->rend());
-            for (llvm::Instruction& inst : llvm::make_early_inc_range(rinst)) {
+            for (llvm::Instruction& inst : llvm::make_early_inc_range(*bb)) {
                 doConstantFolding(&inst);
             }
         }
@@ -134,6 +129,9 @@ struct MemToReg : llvm::PassInfoMixin<MemToReg> {
         llvm::StoreInst* foundStore = nullptr;
         for (auto* user : alloca->users()) {
             if (auto* store = dyn_cast<llvm::StoreInst>(user)) {
+                if (store->getPointerOperand() != alloca || store->getValueOperand() == alloca) {
+                    return nullptr;
+                }
                 if (foundStore) {
                     return nullptr;
                 }
@@ -158,24 +156,35 @@ struct MemToReg : llvm::PassInfoMixin<MemToReg> {
         llvm::DominatorTree* DT = &FAM.getResult<llvm::DominatorTreeAnalysis>(func);
         for (auto* alloca : allocas) {
             if (auto* store = onlyOneStore(alloca)) {
+                bool allLoadsDominated = true;
+                for (auto* user : alloca->users()) {
+                    if (auto* load = dyn_cast<llvm::LoadInst>(user)) {
+                        if (!DT->dominates(store, load) || !load->getType()->isIntegerTy()) {
+                            allLoadsDominated = false;
+                            break;
+                        }
+                    }
+                }
+                if (!allLoadsDominated) {
+                    continue;
+                }
                 llvm::IRBuilder<> builder{store};
                 auto* storee = store->getOperand(0);
                 assert(storee != store->getPointerOperand());
                 if (!storee->getType()->isPointerTy() && storee->getType()->getIntegerBitWidth() != 64) {
-                    storee = builder.CreateSExt(storee, llvm::Type::getInt64Ty(store->getContext()));
+                    if (storee->getType()->isIntegerTy(1)) {
+                        storee = builder.CreateZExt(storee, llvm::Type::getInt64Ty(store->getContext()));
+                    } else {
+                        storee = builder.CreateSExt(storee, llvm::Type::getInt64Ty(store->getContext()));
+                    }
                 }
-                if(storee->getType()->isPointerTy()) {
-                    storee = builder.CreatePtrToInt(storee, llvm::Type::getInt64Ty(store->getContext())  );
+                if (storee->getType()->isPointerTy()) {
+                    storee = builder.CreatePtrToInt(storee, llvm::Type::getInt64Ty(store->getContext()));
                 }
                 for (auto* user : llvm::make_early_inc_range(alloca->users())) {
                     if (user == store)
                         continue;
                     if (auto* load = dyn_cast<llvm::LoadInst>(user)) {
-                        if(!DT->dominates(store, load)) {
-                            load->replaceAllUsesWith(llvm::UndefValue::get(load->getType()));
-                            load->eraseFromParent();
-                            continue;
-                        }
                         auto* localLoad = storee;
                         assert(load->getType()->isIntegerTy());
                         if (load->getType()->getIntegerBitWidth() != 64) {
@@ -188,7 +197,7 @@ struct MemToReg : llvm::PassInfoMixin<MemToReg> {
                 }
                 store->eraseFromParent();
                 alloca->eraseFromParent();
-             }
+            }
         }
     }
 

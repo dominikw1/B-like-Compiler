@@ -363,3 +363,15 @@ TEST(ParserTests, addrof) {
     err("f(a) { return &a; }");
     err("f() { register a = 0; return &a; }");
 }
+
+TEST(ParserTests, regressionFixes) {
+    ok("f(a, b) { return a + b; } main() { register x = 0; register y = 0; return f(x = 1, y = 2); }");
+    ok("main() { ; return 0; }");
+    err("main( {");
+    err("main() { if (1) {} else }");
+    err("main(1) {}");
+    err("main() { auto a[0] = 1; }");
+    err("main() { while (1) register a = 1; }");
+    err("f() {} main() { return f; }");
+    err("main() { return 1@2; }");
+}

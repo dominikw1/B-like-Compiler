@@ -5,11 +5,10 @@
 #include <unordered_set>
 
 #define ASSERT_NAME_IS_NOT_FUNCTION_IF_NAME(node, scope)                                                               \
-                                                                                                                       \
     do {                                                                                                               \
         if (NODE_IS(node, Name)) {                                                                                     \
             auto& lit = NODE_AS_REF(node, Name).literal;                                                               \
-            if (!scope.getOrTransformVariable(lit) && scope.getFunction(lit)) {                                        \
+            if (!scope.isUndecidedParameter(lit) && !scope.getVariable(lit) && scope.getFunction(lit)) {               \
                 throw std::runtime_error(std::format("Function {} found where variable expected", lit));               \
             }                                                                                                          \
         }                                                                                                              \
@@ -122,6 +121,9 @@ void BinaryOperator::doAnalysis(SymbolScope& scope, std::uint32_t depth) {
 }
 
 void ExpressionStatement::doAnalysis(SymbolScope& scope, std::uint32_t depth) {
+    if (!expression) {
+        return;
+    }
     ASSERT_NAME_IS_NOT_FUNCTION_IF_NAME(expression, scope);
     expression->doAnalysis(*scope.duplicate(), depth);
 }
@@ -152,6 +154,7 @@ void AssignmentExpr::doAnalysis(SymbolScope& scope, std::uint32_t depth) {
         // TODO: is l value  analysis
         left->doAnalysis(*scope.duplicate(), depth);
     }
+    ASSERT_NAME_IS_NOT_FUNCTION_IF_NAME(right, scope);
     right->doAnalysis(*scope.duplicate(), depth);
 }
 
@@ -167,6 +170,9 @@ Assignment::Assignment(std::optional<Token> modifyer, Node left, Node right)
         (this->modifyer.value().type != TokenType::Auto && this->modifyer.value().type != TokenType::Register)) {
         throw std::runtime_error("Invalid modifier for assignment");
     }
+    if (this->modifyer && !NODE_IS(this->left, Name)) {
+        throw std::runtime_error("Declaration target must be an identifier");
+    }
     if (this->modifyer && NODE_IS(this->left, Name)) { // if we have a modifyier it IS a Name
         static_cast<Name*>(this->left.get())->isAlloca =
             (this->modifyer && this->modifyer.value().type == TokenType::Auto);
@@ -180,7 +186,7 @@ void Assignment::doAnalysis(SymbolScope& scope, std::uint32_t depth) {
         }
 
         if (auto var = scope.getOrTransformVariable(*name); var) {
-            if (var->type == VariableType::Auto) {
+            if (!modifyer && var->type == VariableType::Auto) {
                 static_cast<Name*>(left.get())->isAlloca = true;
             }
             if (var->depthDecl == depth && modifyer) {
@@ -191,6 +197,7 @@ void Assignment::doAnalysis(SymbolScope& scope, std::uint32_t depth) {
     } else {
         left->doAnalysis(*scope.duplicate(), depth);
     }
+    ASSERT_NAME_IS_NOT_FUNCTION_IF_NAME(right, scope);
     right->doAnalysis(*scope.duplicate(), depth);
 }
 
@@ -247,6 +254,7 @@ If::If(Node condition, Node thenBranch, std::optional<Node> elseBranch)
 }
 
 void If::doAnalysis(SymbolScope& scope, std::uint32_t depth) {
+    ASSERT_NAME_IS_NOT_FUNCTION_IF_NAME(condition, scope);
     condition->doAnalysis(*scope.duplicate(), depth);
     thenBranch->doAnalysis(*scope.duplicate(), depth + 1);
     if (NODE_IS(thenBranch, Assignment)) {
@@ -312,7 +320,7 @@ void Function::doAnalysis(SymbolScope& scope, std::uint32_t depth) {
         if (NODE_IS(parenthesised, Name)) {
             const auto& parName = NODE_AS_REF(parenthesised, Name);
             scope.undecidedParams.insert(parName.literal);
-        } else {
+        } else if (NODE_IS(parenthesised, CommaList)) {
             auto& commaList = NODE_AS_REF(parenthesised, CommaList);
             if (!commaList.assertForAllElems([&](const Node& n) { return NODE_IS(n, Name); })) {
                 throw std::runtime_error("Parameters must be non-function identifiers");
@@ -328,6 +336,8 @@ void Function::doAnalysis(SymbolScope& scope, std::uint32_t depth) {
             if (uniquenessChecker.size() != names.size()) {
                 throw std::runtime_error("Parameter names must be unique");
             }
+        } else {
+            throw std::runtime_error("Parameters must be non-function identifiers");
         }
     }
 
@@ -363,12 +373,17 @@ While::While(Node cond, Node body) : condition{std::move(cond)}, body{std::move(
 }
 
 void While::doAnalysis(SymbolScope& scope, std::uint32_t depth) {
+    ASSERT_NAME_IS_NOT_FUNCTION_IF_NAME(condition, scope);
     condition->doAnalysis(*scope.duplicate(), depth);
+    if (NODE_IS(body, Assignment) && NODE_AS_REF(body, Assignment).modifyer) {
+        throw std::runtime_error("Declaring in an unscoped while body is forbidden!");
+    }
     body->doAnalysis(*scope.duplicate(), depth + 1);
 }
 
 void Return::doAnalysis(SymbolScope& scope, std::uint32_t depth) {
     if (what) {
+        ASSERT_NAME_IS_NOT_FUNCTION_IF_NAME(what.value(), scope);
         what.value()->doAnalysis(*scope.duplicate(), depth);
     }
 }
@@ -383,9 +398,11 @@ FunctionCall::FunctionCall(Node name, std::optional<Node> args) : name{std::move
     if (!this->name || (this->args && !this->args.value())) {
         throw std::runtime_error("Malformed function call");
     }
-    assert(NODE_IS(this->args.value(), Parenthesised));
-    if (this->args && !NODE_AS_REF(this->args.value(), Parenthesised).inner) {
-        this->args = std::nullopt; // remove indirection to empty arg list
+    if (this->args) {
+        assert(NODE_IS(this->args.value(), Parenthesised));
+        if (!NODE_AS_REF(this->args.value(), Parenthesised).inner) {
+            this->args = std::nullopt; // remove indirection to empty arg list
+        }
     }
     if (!NODE_IS(this->name, Name)) {
         throw std::runtime_error("Function name must be unparenthesised identifier. Is: " + this->name->toString());
@@ -428,6 +445,8 @@ CommaList::CommaList(Node left, Node right) : left{std::move(left)}, right{std::
 }
 
 void CommaList::doAnalysis(SymbolScope& scope, std::uint32_t depth) {
+    ASSERT_NAME_IS_NOT_FUNCTION_IF_NAME(left, scope);
+    ASSERT_NAME_IS_NOT_FUNCTION_IF_NAME(right, scope);
     left->doAnalysis(*scope.duplicate(), depth);
     right->doAnalysis(*scope.duplicate(), depth);
 }
@@ -437,8 +456,10 @@ Parenthesised::Parenthesised(std::optional<Node> inner) : inner{std::move(inner)
     }
 }
 void Parenthesised::doAnalysis(SymbolScope& scope, std::uint32_t depth) {
-    if (inner)
+    if (inner) {
+        ASSERT_NAME_IS_NOT_FUNCTION_IF_NAME(inner.value(), scope);
         inner.value()->doAnalysis(*scope.duplicate(), depth);
+    }
 }
 
 ArrayIndexing::ArrayIndexing(Node array, Node index) : array{std::move(array)}, index{std::move(index)} {

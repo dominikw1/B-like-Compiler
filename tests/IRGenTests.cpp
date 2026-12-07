@@ -202,3 +202,42 @@ TEST(IRGenTests, functionCallWithParam) {
             }
     )");
 }
+
+TEST(IRGenTests, shadowingAutoAndRegister) {
+    VERIFY_VALID(
+        R"(
+            main() {
+                auto x = 1;
+                {
+                    register x = 2;
+                    x = 3;
+                }
+                return x;
+            }
+    )");
+}
+
+TEST(IRGenTests, earlyReturnInNestedScope) {
+    VERIFY_VALID(
+        R"(
+            main() {
+                {
+                    return 1;
+                }
+                return 2;
+            }
+    )");
+}
+
+TEST(IRGenTests, returnPointerAndBoolConversions) {
+    VERIFY_VALID(
+        R"(
+            f(x) { return x; }
+            g() { auto x = 0; return &x; }
+            main(a) {
+                auto b = (a <= 5);
+                register n = !&b;
+                return f(a == 1) + b + n + g();
+            }
+    )");
+}

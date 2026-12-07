@@ -123,18 +123,10 @@ struct SHL64ri : public Pattern {
     bool matches(llvm::Value* rootVal) override {
         if (auto* root = dyn_cast<llvm::Instruction>(rootVal)) {
             if (root->getOpcode() == llvm::Instruction::Shl) {
-                // exactly one of them is const
-                if (!(notConst(root->getOperand(0)) != notConst(root->getOperand(1)))) {
-                    return false;
+                if (auto* intVal = dyn_cast<llvm::ConstantInt>(root->getOperand(1))) {
+                    auto rawVal = intVal->getSExtValue();
+                    return rawVal >= 0 && rawVal <= 255;
                 }
-                llvm::Value* immediate = root->getOperand(0);
-                if (notConst(immediate)) {
-                    immediate = root->getOperand(1);
-                }
-                assert(dyn_cast<llvm::ConstantInt>(immediate));
-                auto* intVal = cast<llvm::ConstantInt>(immediate);
-                auto rawVal = intVal->getSExtValue();
-                return rawVal >= INT32_MIN && rawVal <= INT32_MAX;
             }
         }
         return false;
@@ -143,20 +135,11 @@ struct SHL64ri : public Pattern {
         assert(dyn_cast<llvm::Instruction>(rootVal));
         auto* root = cast<llvm::Instruction>(rootVal);
         covered.insert(root);
-        if (isConst(root->getOperand(0))) {
-            covered.insert(root->getOperand(0));
-        } else {
-            covered.insert(root->getOperand(1));
-        }
+        covered.insert(root->getOperand(1));
     }
     void replace(llvm::Module& module, llvm::Value* rootVal, llvm::Value* parent) override {
         assert(dyn_cast<llvm::Instruction>(rootVal));
         auto* root = cast<llvm::Instruction>(rootVal);
-        llvm::Value* immediate = root->getOperand(0);
-        llvm::Value* registerVal = root->getOperand(1);
-        if (notConst(immediate)) {
-            std::swap(immediate, registerVal);
-        }
         auto* call = llvm::IRBuilder<>{root}.CreateCall(getInstruction(module, "SHL64ri",
                                                                        llvm::Type::getInt64Ty(module.getContext()),
                                                                        {
@@ -202,18 +185,10 @@ struct SAR64ri : public Pattern {
     bool matches(llvm::Value* rootVal) override {
         if (auto* root = dyn_cast<llvm::Instruction>(rootVal)) {
             if (root->getOpcode() == llvm::Instruction::AShr) {
-                // exactly one of them is const
-                if (!(notConst(root->getOperand(0)) != notConst(root->getOperand(1)))) {
-                    return false;
+                if (auto* intVal = dyn_cast<llvm::ConstantInt>(root->getOperand(1))) {
+                    auto rawVal = intVal->getSExtValue();
+                    return rawVal >= 0 && rawVal <= 255;
                 }
-                llvm::Value* immediate = root->getOperand(0);
-                if (notConst(immediate)) {
-                    immediate = root->getOperand(1);
-                }
-                assert(dyn_cast<llvm::ConstantInt>(immediate));
-                auto* intVal = cast<llvm::ConstantInt>(immediate);
-                auto rawVal = intVal->getSExtValue();
-                return rawVal >= INT32_MIN && rawVal <= INT32_MAX;
             }
         }
         return false;
@@ -222,20 +197,11 @@ struct SAR64ri : public Pattern {
         assert(dyn_cast<llvm::Instruction>(rootVal));
         auto* root = cast<llvm::Instruction>(rootVal);
         covered.insert(root);
-        if (isConst(root->getOperand(0))) {
-            covered.insert(root->getOperand(0));
-        } else {
-            covered.insert(root->getOperand(1));
-        }
+        covered.insert(root->getOperand(1));
     }
     void replace(llvm::Module& module, llvm::Value* rootVal, llvm::Value* parent) override {
         assert(dyn_cast<llvm::Instruction>(rootVal));
         auto* root = cast<llvm::Instruction>(rootVal);
-        llvm::Value* immediate = root->getOperand(0);
-        llvm::Value* registerVal = root->getOperand(1);
-        if (notConst(immediate)) {
-            std::swap(immediate, registerVal);
-        }
         auto* call = llvm::IRBuilder<>{root}.CreateCall(getInstruction(module, "SAR64ri",
                                                                        llvm::Type::getInt64Ty(module.getContext()),
                                                                        {
@@ -243,7 +209,7 @@ struct SAR64ri : public Pattern {
                                                                            llvm::Type::getInt64Ty(module.getContext()),
                                                                        }),
                                                         {root->getOperand(0), root->getOperand(1)});
-        correctImmediates[call].emplace(root->getOperand(1), 1);
+        correctImmediates[call].emplace(call->getOperand(1), 1);
         root->replaceAllUsesWith(call);
         root->eraseFromParent();
     }
@@ -286,9 +252,10 @@ struct LEA_instead_of_add_mul : public Pattern {
                constVal->getSExtValue() == 8;
     }
 
-    static bool isFittingMul(llvm::Value* v) {
+    static bool isFittingMul(llvm::Value* v, const llvm::BasicBlock* parentBB) {
         auto* mulInst = dyn_cast<llvm::Instruction>(v);
-        if (mulInst && mulInst->getOpcode() == llvm::Instruction::Mul) {
+        if (mulInst && mulInst->getOpcode() == llvm::Instruction::Mul && mulInst->hasOneUse() &&
+            mulInst->getParent() == parentBB) {
             return isFittingConstVal(mulInst->getOperand(0)) || isFittingConstVal(mulInst->getOperand(1));
         }
         return false;
@@ -298,7 +265,8 @@ struct LEA_instead_of_add_mul : public Pattern {
         if (auto* rootInst = dyn_cast<llvm::Instruction>(root)) {
             if (rootInst->getOpcode() == llvm::Instruction::Add) {
                 return (rootInst->getOperand(0) != rootInst->getOperand(1)) &&
-                       (isFittingMul(rootInst->getOperand(0)) || isFittingMul(rootInst->getOperand(1)));
+                       (isFittingMul(rootInst->getOperand(0), rootInst->getParent()) ||
+                        isFittingMul(rootInst->getOperand(1), rootInst->getParent()));
             }
         }
         return false;
@@ -308,7 +276,7 @@ struct LEA_instead_of_add_mul : public Pattern {
         covered.insert(root);
         auto* addInst = cast<llvm::Instruction>(root);
         llvm::Instruction* mulInst = nullptr;
-        if (isFittingMul(addInst->getOperand(0))) {
+        if (isFittingMul(addInst->getOperand(0), addInst->getParent())) {
             mulInst = cast<llvm::Instruction>(addInst->getOperand(0));
         } else {
             mulInst = cast<llvm::Instruction>(addInst->getOperand(1));
@@ -321,16 +289,15 @@ struct LEA_instead_of_add_mul : public Pattern {
         assert(dyn_cast<llvm::Instruction>(rootVal));
         auto* root = cast<llvm::Instruction>(rootVal);
 
-        auto* mulSide =
-            cast<llvm::Instruction>(isFittingMul(root->getOperand(0)) ? root->getOperand(0) : root->getOperand(1));
-        auto* nonMulSide = (root->getOperand(0) == mulSide) ? root->getOperand(1) : root->getOperand(0);
+        unsigned mulIdx = isFittingMul(root->getOperand(0), root->getParent()) ? 0 : 1;
+        auto* mulSide = cast<llvm::Instruction>(root->getOperand(mulIdx));
+        auto* nonMulSide = root->getOperand(1 - mulIdx);
         assert(mulSide != nonMulSide);
         assert(mulSide->getOpcode() == llvm::Instruction::Mul);
 
-        auto* immediate = llvm::cast<llvm::ConstantInt>(
-            isFittingConstVal(mulSide->getOperand(0)) ? mulSide->getOperand(0) : mulSide->getOperand(1));
-        auto* mulNonIMmediate = (mulSide->getOperand(0) == immediate) ? mulSide->getOperand(1) : mulSide->getOperand(0);
-        assert(immediate != mulNonIMmediate);
+        unsigned immIdx = isFittingConstVal(mulSide->getOperand(0)) ? 0 : 1;
+        auto* immediate = llvm::cast<llvm::ConstantInt>(mulSide->getOperand(immIdx));
+        auto* mulNonIMmediate = mulSide->getOperand(1 - immIdx);
 
         auto* lea = llvm::IRBuilder<>{root}.CreateCall(
             getInstruction(module, "LEA64rm", llvm::Type::getInt64Ty(module.getContext()),
@@ -473,7 +440,7 @@ struct MUL64ri : public Pattern {
                                                                            llvm::Type::getInt64Ty(module.getContext()),
                                                                            llvm::Type::getInt64Ty(module.getContext()),
                                                                        }),
-                                                        {root->getOperand(0), root->getOperand(1)});
+                                                        {registerVal, immediate});
         correctImmediates[call].emplace(call->getOperand(1), 1);
 
         root->replaceAllUsesWith(call);
@@ -512,7 +479,7 @@ struct And64rr : public Pattern {
 struct And64ri : public Pattern {
     bool matches(llvm::Value* rootVal) override {
         if (auto* root = dyn_cast<llvm::Instruction>(rootVal)) {
-            if (root->getOpcode() == llvm::Instruction::Add) {
+            if (root->getOpcode() == llvm::Instruction::And) {
                 // exactly one of them is const
                 if (!(notConst(root->getOperand(0)) != notConst(root->getOperand(1)))) {
                     return false;
@@ -551,7 +518,7 @@ struct And64ri : public Pattern {
                                                                            llvm::Type::getInt64Ty(module.getContext()),
                                                                            llvm::Type::getInt64Ty(module.getContext()),
                                                                        }),
-                                                        {root->getOperand(0), root->getOperand(1)});
+                                                        {registerVal, immediate});
         correctImmediates[call].emplace(call->getOperand(1), 1);
         root->replaceAllUsesWith(call);
         root->eraseFromParent();
@@ -628,7 +595,7 @@ struct Or64ri : public Pattern {
                                                                            llvm::Type::getInt64Ty(module.getContext()),
                                                                            llvm::Type::getInt64Ty(module.getContext()),
                                                                        }),
-                                                        {root->getOperand(0), root->getOperand(1)});
+                                                        {registerVal, immediate});
         correctImmediates[call].emplace(call->getOperand(1), 1);
 
         root->replaceAllUsesWith(call);
@@ -714,10 +681,7 @@ struct SUB64ri : public Pattern {
     void markCovered(llvm::Value* rootVal, std::unordered_set<llvm::Value*>& covered) override {
         auto* root = cast<llvm::Instruction>(rootVal);
         covered.insert(root);
-        if (isConst(root->getOperand(0)))
-            covered.insert(root->getOperand(0));
-        else
-            covered.insert(root->getOperand(1));
+        covered.insert(root->getOperand(1));
     }
     void replace(llvm::Module& module, llvm::Value* rootVal, llvm::Value* parent) override {
         auto* root = cast<llvm::Instruction>(rootVal);
@@ -931,7 +895,7 @@ struct Zext : public Pattern { // TODO: replace by  actual zext
         // and with (1<< numBitsToKeep) -1
 
         auto* zext =
-            builder.CreateCall(getInstruction(module, "AND64ri", llvm::Type::getVoidTy(module.getContext()),
+            builder.CreateCall(getInstruction(module, "AND64ri", llvm::Type::getInt64Ty(module.getContext()),
                                               {
                                                   llvm::Type::getInt64Ty(module.getContext()),
                                                   llvm::Type::getInt64Ty(module.getContext()),
@@ -1065,6 +1029,55 @@ struct IntToPTrDummy : public Pattern {
     std::uint16_t getSize() override { return 1; }
 };
 
+struct TruncDummy : public Pattern {
+    bool matches(llvm::Value* root) override { return llvm::isa<llvm::TruncInst>(root); }
+    void markCovered(llvm::Value* root, std::unordered_set<llvm::Value*>& covered) override { covered.insert(root); }
+    void replace(llvm::Module& module, llvm::Value* rootVal, llvm::Value* parent) override {
+        auto* truncInst = cast<llvm::TruncInst>(rootVal);
+        truncInst->replaceAllUsesWith(truncInst->getOperand(0));
+        truncInst->eraseFromParent();
+    }
+    std::uint16_t getSize() override { return 1; }
+};
+
+struct SDIV64rr : public Pattern {
+    bool matches(llvm::Value* root) override {
+        if (auto* rootInst = dyn_cast<llvm::Instruction>(root)) {
+            return rootInst->getOpcode() == llvm::Instruction::SDiv;
+        }
+        return false;
+    }
+    void markCovered(llvm::Value* root, std::unordered_set<llvm::Value*>& covered) override { covered.insert(root); }
+    void replace(llvm::Module& module, llvm::Value* rootVal, llvm::Value* parent) override {
+        auto* root = cast<llvm::Instruction>(rootVal);
+        auto* i64 = llvm::Type::getInt64Ty(module.getContext());
+        auto* call = llvm::IRBuilder<>{root}.CreateCall(getInstruction(module, "SDIV64rr", i64, {i64, i64}),
+                                                        {root->getOperand(0), root->getOperand(1)});
+        root->replaceAllUsesWith(call);
+        root->eraseFromParent();
+    }
+    std::uint16_t getSize() override { return 1; }
+};
+
+struct SREM64rr : public Pattern {
+    bool matches(llvm::Value* root) override {
+        if (auto* rootInst = dyn_cast<llvm::Instruction>(root)) {
+            return rootInst->getOpcode() == llvm::Instruction::SRem;
+        }
+        return false;
+    }
+    void markCovered(llvm::Value* root, std::unordered_set<llvm::Value*>& covered) override { covered.insert(root); }
+    void replace(llvm::Module& module, llvm::Value* rootVal, llvm::Value* parent) override {
+        auto* root = cast<llvm::Instruction>(rootVal);
+        auto* i64 = llvm::Type::getInt64Ty(module.getContext());
+        auto* call = llvm::IRBuilder<>{root}.CreateCall(getInstruction(module, "SREM64rr", i64, {i64, i64}),
+                                                        {root->getOperand(0), root->getOperand(1)});
+        root->replaceAllUsesWith(call);
+        root->eraseFromParent();
+    }
+    std::uint16_t getSize() override { return 1; }
+};
+
 struct Br : public Pattern {
     bool matches(llvm::Value* root) override {
         if (auto* rootInst = dyn_cast<llvm::BranchInst>(root)) {
@@ -1104,7 +1117,8 @@ struct BrAndCompRR : public Pattern {
         if (auto* rootInst = dyn_cast<llvm::BranchInst>(root)) {
             if (!rootInst->isConditional())
                 return false;
-            return nullptr != dyn_cast<llvm::CmpInst>(rootInst->getCondition());
+            auto* cmp = dyn_cast<llvm::CmpInst>(rootInst->getCondition());
+            return cmp && cmp->hasOneUse() && cmp->getParent() == rootInst->getParent();
         }
         return false;
     }
@@ -1144,8 +1158,9 @@ struct BrAndCompRI : public Pattern {
         if (auto* rootInst = dyn_cast<llvm::BranchInst>(root)) {
             if (!rootInst->isConditional())
                 return false;
-            return nullptr != dyn_cast<llvm::CmpInst>(rootInst->getCondition()) &&
-                   isConstAndFits(dyn_cast<llvm::CmpInst>(rootInst->getCondition())->getOperand(1));
+            auto* cmp = dyn_cast<llvm::CmpInst>(rootInst->getCondition());
+            return cmp && cmp->hasOneUse() && cmp->getParent() == rootInst->getParent() &&
+                   isConstAndFits(cmp->getOperand(1));
         }
         return false;
     }
@@ -1289,7 +1304,7 @@ struct Storemi : public Pattern {
     std::unordered_map<llvm::StoreInst*, llvm::Value*> immedateStore; // if it is replaced by another pattern ig?
     bool matches(llvm::Value* rootVal) override {
         if (auto* root = dyn_cast<llvm::StoreInst>(rootVal)) {
-            return dyn_cast<llvm::ConstantInt>(root->getOperand(0));
+            return isConstAndFits(root->getOperand(0));
         }
         return false;
     }
@@ -1371,7 +1386,7 @@ struct GEP : public Pattern {
     }
     void markCovered(llvm::Value* rootVal, std::unordered_set<llvm::Value*>& covered) override {
         byteStoreMap[cast<llvm::GetElementPtrInst>(rootVal)] =
-            getBytesFromIntType((*cast<llvm::GetElementPtrInst>(rootVal)->idx_begin())->getType());
+            getBytesFromIntType(cast<llvm::GetElementPtrInst>(rootVal)->getSourceElementType());
         covered.insert(rootVal);
     }
     void replace(llvm::Module& module, llvm::Value* rootVal, llvm::Value* parent) override {
@@ -1405,7 +1420,13 @@ struct GEPi : public Pattern {
 
     bool matches(llvm::Value* rootVal) override {
         if (auto* root = dyn_cast<llvm::GetElementPtrInst>(rootVal)) {
-            return dyn_cast<llvm::ConstantInt>(*root->idx_begin());
+            if (root->getNumIndices() != 1)
+                return false;
+            if (auto* idx = dyn_cast<llvm::ConstantInt>(*root->idx_begin())) {
+                __int128 byteSize = getBytesFromIntType(root->getSourceElementType());
+                __int128 offset = static_cast<__int128>(idx->getSExtValue()) * byteSize;
+                return offset >= INT32_MIN && offset <= INT32_MAX;
+            }
         }
         return false;
     }
@@ -1465,6 +1486,9 @@ std::vector<std::unique_ptr<Pattern>> fillPatterns() noexcept {
     patterns.push_back(std::make_unique<GEPi>());
     patterns.push_back(std::make_unique<PtrToIntDummy>());
     patterns.push_back(std::make_unique<IntToPTrDummy>());
+    patterns.push_back(std::make_unique<TruncDummy>());
+    patterns.push_back(std::make_unique<SDIV64rr>());
+    patterns.push_back(std::make_unique<SREM64rr>());
     patterns.push_back(std::make_unique<Sext>());
     patterns.push_back(std::make_unique<PhiDummy>());
     patterns.push_back(std::make_unique<BrAndCompRR>());
@@ -1575,14 +1599,24 @@ void fixupConstants(llvm::Function& func) {
                                                llvm::Type::getInt64Ty(func.getContext()),
                                            }),
                             {llvm::ConstantInt::get(llvm::Type::getInt64Ty(func.getContext()), intValue, true)});
+                        correctImmediates[call].emplace(call->getOperand(0), 0);
                         constants[intValue] = call;
                     }
-                    // llvm::errs() << "replacing constant int op  " << i << " :";
-                    // constInt->print(llvm::errs());
-                    // llvm::errs() << " in instr ";
-                    // instr.print(llvm::errs());
-                    // llvm::errs() << "\n";
                     instr.setOperand(i, constants[intValue]);
+                } else if (llvm::isa<llvm::UndefValue>(op)) {
+                    if (!constants.contains(0)) {
+                        llvm::IRBuilder<> builder{func.getContext()};
+                        builder.SetInsertPoint(func.getEntryBlock().getFirstInsertionPt());
+                        auto* call = builder.CreateCall(
+                            getInstruction(*func.getParent(), "MOV64ri", llvm::Type::getInt64Ty(func.getContext()),
+                                           {
+                                               llvm::Type::getInt64Ty(func.getContext()),
+                                           }),
+                            {llvm::ConstantInt::get(llvm::Type::getInt64Ty(func.getContext()), 0, true)});
+                        correctImmediates[call].emplace(call->getOperand(0), 0);
+                        constants[0] = call;
+                    }
+                    instr.setOperand(i, constants[0]);
                 }
             }
         }
@@ -1748,11 +1782,16 @@ void cleanUp(llvm::Function& func) {
 
 llvm::DenseSet<llvm::StringRef> doInstructionSelection(llvm::Module& module) {
     correctImmediates.clear();
+    patterns = fillPatterns();
     llvm::DenseSet<llvm::StringRef> normalFunctions;
+
+    // Collect all user-defined and external functions before instruction selection adds machine-op declarations.
+    for (auto& func : module) {
+        normalFunctions.insert(func.getName());
+    }
 
     for (auto& func : llvm::make_early_inc_range(module)) {
         if (!func.isDeclaration()) {
-            normalFunctions.insert(func.getName());
             selectFunction(func);
             cleanUp(func);
         }

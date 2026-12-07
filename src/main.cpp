@@ -18,17 +18,28 @@ int main(int argc, char** argv) {
     }
     try {
         bool earlyAbort = (argc == 3);
-        std::ifstream input{std::string(argv[earlyAbort ? 2 : 1])};
+        std::string_view flag = earlyAbort ? std::string_view{argv[1]} : std::string_view{};
+        if (earlyAbort && flag != "-c" && flag != "-a" && flag != "-l" && flag != "-i" && flag != "-r") {
+            std::cerr << "Unknown option: " << flag << "\n";
+            std::cerr << "Usage: " << argv[0] << " [-c/-a/-l/-i/-r] <input>\n";
+            return EXIT_FAILURE;
+        }
+        std::string inputPath{argv[earlyAbort ? 2 : 1]};
+        std::ifstream input{inputPath};
+        if (!input.is_open()) {
+            std::cerr << "Failed to open input file: " << inputPath << "\n";
+            return EXIT_FAILURE;
+        }
         std::string program{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
         auto lexed{scan(program)};
         auto ast{parse(lexed)};
 
-        if (earlyAbort && std::string_view{argv[1]}.starts_with("-c")) {
+        if (earlyAbort && flag == "-c") {
             // only AST build and sema
             return EXIT_SUCCESS;
         }
 
-        if (earlyAbort && std::string_view{argv[1]}.starts_with("-a")) {
+        if (earlyAbort && flag == "-a") {
             std::cout << ast.sExpression() << "\n";
             return EXIT_SUCCESS;
         }
@@ -36,19 +47,19 @@ int main(int argc, char** argv) {
         auto IR = generateIR(std::move(ast));
         optimize(IR.module.get());
 
-        if (earlyAbort && std::string_view{argv[1]}.starts_with("-l")) {
+        if (earlyAbort && flag == "-l") {
             IR.module->print(llvm::outs(), nullptr);
             return EXIT_SUCCESS;
         }
 
         auto normalFunctions = doInstructionSelection(*IR.module);
-        if (earlyAbort && std::string_view{argv[1]}.starts_with("-i")) {
+        if (earlyAbort && flag == "-i") {
             IR.module->print(llvm::outs(), nullptr);
             return EXIT_SUCCESS;
         }
 
         allocateRegisters(*IR.module, normalFunctions);
-        if (earlyAbort && std::string_view{argv[1]}.starts_with("-r")) {
+        if (earlyAbort && flag == "-r") {
             IR.module->print(llvm::outs(), nullptr);
             return EXIT_SUCCESS;
         }

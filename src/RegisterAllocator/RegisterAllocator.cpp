@@ -32,8 +32,8 @@ class RegisterAllocator {
 
     constexpr static std::uint8_t RETURN_VALUE_REGISTER = 0;
     constexpr static std::uint8_t DEFAULT_OUTPUT_REGISTER = 1;
-    constexpr static std::uint8_t STACK_POINTER_REGISTER = 5;
-    constexpr static std::uint8_t FRAME_POINTER_REGISTER = 4;
+    constexpr static std::uint8_t STACK_POINTER_REGISTER = 4;
+    constexpr static std::uint8_t FRAME_POINTER_REGISTER = 5;
     constexpr static std::uint8_t PHI_TEMP_REGISTER = 13;
     constexpr static std::uint8_t SPILL_START_REGISTER = 14;
     constexpr static std::uint8_t ZERO_REGISTER = 15;
@@ -83,7 +83,7 @@ class RegisterAllocator {
                                           llvm::Module& module) {
         auto* spill =
             builder.CreateCall(getInstruction(module, "R_MOV64mr", voidTy, {i64Ty, i64Ty, i64Ty, i64Ty, i64Ty}),
-                               {getI64(FRAME_POINTER_REGISTER), getI64(8), getI64(ZERO_REGISTER),
+                               {getI64(STACK_POINTER_REGISTER), getI64(8), getI64(ZERO_REGISTER),
                                 getI64(stackPointerOffset), getI64(registerNum)});
     }
 
@@ -176,7 +176,7 @@ class RegisterAllocator {
         // initialise stack spill start
         auto* spillStart =
             builder.CreateCall(getInstruction(module, "R_LEA64rm", voidTy, {i64Ty, i64Ty, i64Ty, i64Ty, i64Ty}),
-                               {getI64(SPILL_START_REGISTER), getI64(STACK_POINTER_REGISTER), getI64(8),
+                               {getI64(SPILL_START_REGISTER), getI64(FRAME_POINTER_REGISTER), getI64(8),
                                 getI64(ZERO_REGISTER), getI64(0 /*- final stacksize, to be adjusted later*/)});
         return {old_stackSetup, spillStart};
     }
@@ -211,7 +211,11 @@ class RegisterAllocator {
 
     void handleSimplePhi(llvm::PHINode& phi, llvm::BasicBlock* pred, llvm::Function& func) {
         assert(stackSlot.contains(&phi));
-        loadFromStack(DEFAULT_OUTPUT_REGISTER, phi.getIncomingValueForBlock(pred), module);
+        auto* incoming = phi.getIncomingValueForBlock(pred);
+        if (incoming == &phi) {
+            return;
+        }
+        loadFromStack(DEFAULT_OUTPUT_REGISTER, incoming, module);
         spillToStackHere(DEFAULT_OUTPUT_REGISTER, stackSlot[&phi], module);
     }
 
@@ -331,10 +335,28 @@ class RegisterAllocator {
                     continue;
                 }
                 if (auto* call = dyn_cast<llvm::CallInst>(&inst)) {
+                    auto calleeName = call->getCalledFunction()->getName();
                     // this already is a register - allocated instr
-                    if (call->getCalledFunction()->getName().starts_with("R_") ||
-                        call->getCalledFunction()->getName().starts_with("FRAME_DESTROY") ||
-                        normalFunctions.contains(call->getCalledFunction()->getName())) {
+                    if (calleeName.starts_with("R_") || calleeName.starts_with("FRAME_DESTROY") ||
+                        normalFunctions.contains(calleeName)) {
+                        continue;
+                    }
+                    // Variable shifts on x86-64 require the shift count in rcx (reg 1), so place the value in rdx (reg 2).
+                    if (calleeName == "SHL64rr" || calleeName == "SHR64rr" || calleeName == "SAR64rr") {
+                        builder.SetInsertPoint(&inst);
+                        loadFromStack(2, call->getArgOperand(0), module);
+                        call->setArgOperand(0, getI64(2));
+                        loadFromStack(1, call->getArgOperand(1), module);
+                        call->setArgOperand(1, getI64(1));
+                        continue;
+                    }
+                    // Signed division/remainder on x86-64 uses rax (reg 0) as dividend and a non-rax/rdx register (rbx = 3) as divisor.
+                    if (calleeName == "SDIV64rr" || calleeName == "SREM64rr") {
+                        builder.SetInsertPoint(&inst);
+                        loadFromStack(0, call->getArgOperand(0), module);
+                        call->setArgOperand(0, getI64(0));
+                        loadFromStack(3, call->getArgOperand(1), module);
+                        call->setArgOperand(1, getI64(3));
                         continue;
                     }
                 }
@@ -350,7 +372,7 @@ class RegisterAllocator {
                     }
                     if (auto* call = dyn_cast<llvm::CallInst>(op);
                         call && call->getCalledFunction()->getName().starts_with("FRAME_SETUP")) {
-                        inst.setOperand(i, getI64(STACK_POINTER_REGISTER));
+                        inst.setOperand(i, getI64(FRAME_POINTER_REGISTER));
                         ++skipped;
                         continue;
                     }
@@ -385,18 +407,22 @@ class RegisterAllocator {
     }
 
     void updateStackSize(llvm::Function& func, llvm::Instruction* spillInit) {
-        std::uint64_t slots = stackSlot.size();
+        std::uint64_t slots = currStackSlot;
         auto* stack_alloc = cast<llvm::CallInst>(func.getEntryBlock().getFirstInsertionPt());
         std::uint64_t currVal = dyn_cast<llvm::ConstantInt>(stack_alloc->getOperand(0))->getZExtValue();
         std::uint64_t supposedStackSize = slots * 8 + currVal;
-       
-        stack_alloc->setOperand(0, getI64(supposedStackSize + 16));
-        spillInit->setOperand(4, getI64(-supposedStackSize - 16));
-        // the 16 offset might be unnecessary idk it segfaults if i dont do it because we overwrite fp
+        std::uint64_t alignedStackSize = ((supposedStackSize + 15) / 16) * 16;
+
+        stack_alloc->setOperand(0, getI64(alignedStackSize));
+        spillInit->setOperand(4, getI64(-static_cast<std::int64_t>(alignedStackSize)));
     }
 
     void transformCall(llvm::CallInst* oldCall) {
         builder.SetInsertPoint(oldCall);
+
+        std::uint64_t stackArgBytes = (oldCall->arg_size() > 6) ? (oldCall->arg_size() - 6) * 8 : 0;
+        builder.CreateCall(getInstruction(*oldCall->getModule(), "R_ADJCALLSTACKDOWN", voidTy, {i64Ty}),
+                           {getI64(stackArgBytes)});
 
         for (size_t i = 0; i < oldCall->arg_size(); ++i) {
             if (i < argumentLocationRegister.size()) {
@@ -407,10 +433,6 @@ class RegisterAllocator {
                     loadFromStack(argumentLocationRegister[i], oldCall->getArgOperand(i), *oldCall->getModule());
                 }
             } else {
-                if (i == 6) {
-                    builder.CreateCall(getInstruction(*oldCall->getModule(), "R_ADJCALLSTACKDOWN", voidTy, {i64Ty}),
-                                       {getI64((oldCall->arg_size() - 6) * 8)});
-                }
                 // misusing the phi register here because 1 is taken...
                 if (dyn_cast<llvm::ConstantInt>(oldCall->getArgOperand(i))) {
                     builder.CreateCall(getInstruction(*oldCall->getModule(), "R_MOV64ri", voidTy, {i64Ty, i64Ty}),
@@ -424,10 +446,8 @@ class RegisterAllocator {
 
         auto* func = getInstruction(*oldCall->getModule(), "R_CALL", voidTy, {llvm::PointerType::get(context, 0)});
         builder.CreateCall(func, oldCall->getCalledFunction());
-        if (oldCall->arg_size() > 6) {
-            builder.CreateCall(getInstruction(*oldCall->getModule(), "R_ADJCALLSTACKUP", voidTy, {i64Ty}),
-                               {getI64((oldCall->arg_size() - 6) * 8)});
-        }
+        builder.CreateCall(getInstruction(*oldCall->getModule(), "R_ADJCALLSTACKUP", voidTy, {i64Ty}),
+                           {getI64(stackArgBytes)});
         spillToStackHere(RETURN_VALUE_REGISTER, stackSlot[oldCall], *oldCall->getModule());
     }
 
@@ -443,30 +463,45 @@ class RegisterAllocator {
         "R_MOVSXB64rr", "R_MOVSXB64rm", "R_MOVSXW32rr", "R_MOVSXW32rm", "R_MOVSXW64rr", "R_MOVSXW64rm",
         "R_MOVSXWD4rr", "R_MOVSXWD4rm", "R_LEA64rm",    "R_IMUL64rri",  "R_SETcc8r"};
 
-    constexpr static std::array<std::string_view, 21> firstOpDestInstructions_PreReg{
-        "SUB64rr", "SUB64ri", "ADD64rr", "ADD64ri", "IMUL64rr", "AND64rr", "AND64ri", "OR64rr",  "OR64ri",
-        "XOR64rr", "XOR64ri", "SHL64rr", "SHL64ri", "SHR64rr",  "SHR64ri", "SAR64rr", "SAR64ri", "SETcc8r"};
+    constexpr static std::array<std::string_view, 14> firstOpDestInstructions_PreReg{
+        "SUB64rr", "SUB64ri", "ADD64rr", "ADD64ri", "IMUL64rr", "AND64rr", "AND64ri",
+        "OR64rr",  "OR64ri",  "XOR64rr", "XOR64ri", "SHL64ri",  "SHR64ri", "SAR64ri"};
 
-    constexpr static std::array<std::string_view, 21> firstOpDestInstructions{
-        "R_SUB64rr", "R_SUB64ri", "R_ADD64rr", "R_ADD64ri", "R_IMUL64rr", "R_AND64rr",
-        "R_AND64ri", "R_OR64rr",  "R_OR64ri",  "R_XOR64rr", "R_XOR64ri",  "R_SHL64rr",
-        "R_SHL64ri", "R_SHR64rr", "R_SHR64ri", "R_SAR64rr", "R_SAR64ri",  "R_SETcc8r"};
+    constexpr static std::array<std::string_view, 14> firstOpDestInstructions{
+        "R_SUB64rr", "R_SUB64ri", "R_ADD64rr", "R_ADD64ri", "R_IMUL64rr", "R_AND64rr", "R_AND64ri",
+        "R_OR64rr",  "R_OR64ri",  "R_XOR64rr", "R_XOR64ri", "R_SHL64ri",  "R_SHR64ri", "R_SAR64ri"};
 
     void transformInstructions(llvm::Function& func) {
         for (auto& bb : func) {
             for (auto& instr : bb) {
                 if (auto* call = dyn_cast<llvm::CallInst>(&instr)) {
-                    if (call->getCalledFunction()->getName().starts_with("R_") ||
-                        call->getCalledFunction()->getName().starts_with("Jcc")) {
-                        // llvm::errs() << "skipping transform of " << call->getCalledFunction()->getName() << "\n";
+                    auto calleeName = call->getCalledFunction()->getName();
+                    if (calleeName.starts_with("R_") || calleeName.starts_with("Jcc")) {
                         continue;
                     }
                     if (!call->getCalledFunction()->getFunctionType()->getReturnType()->isVoidTy()) {
-                        // not just simple rename
-                        if (auto it =
-                                std::find(destShiftInstructions_PreReg.begin(), destShiftInstructions_PreReg.end(),
-                                          std::string_view{call->getCalledFunction()->getName()});
-                            it != destShiftInstructions_PreReg.end()) {
+                        if (calleeName == "SHL64rr" || calleeName == "SHR64rr" || calleeName == "SAR64rr") {
+                            std::string_view newName =
+                                (calleeName == "SHL64rr") ? "R_SHL64rr"sv
+                                : (calleeName == "SHR64rr") ? "R_SHR64rr"sv
+                                                            : "R_SAR64rr"sv;
+                            builder.SetInsertPoint(call);
+                            builder.CreateCall(getInstruction(module, newName, voidTy, {i64Ty}),
+                                               {call->getArgOperand(0)});
+                            builder.CreateCall(getInstruction(module, "R_MOV64rr", voidTy, {i64Ty, i64Ty}),
+                                               {getI64(DEFAULT_OUTPUT_REGISTER), call->getArgOperand(0)});
+                        } else if (calleeName == "SDIV64rr" || calleeName == "SREM64rr") {
+                            builder.SetInsertPoint(call);
+                            builder.CreateCall(getInstruction(module, "R_CQO", voidTy, {}), {});
+                            builder.CreateCall(getInstruction(module, "R_IDIV64r", voidTy, {i64Ty}),
+                                               {call->getArgOperand(1)});
+                            std::uint8_t resultReg = (calleeName == "SREM64rr") ? 2 : 0;
+                            builder.CreateCall(getInstruction(module, "R_MOV64rr", voidTy, {i64Ty, i64Ty}),
+                                               {getI64(DEFAULT_OUTPUT_REGISTER), getI64(resultReg)});
+                        } else if (auto it = std::find(destShiftInstructions_PreReg.begin(),
+                                                       destShiftInstructions_PreReg.end(),
+                                                       std::string_view{calleeName});
+                                   it != destShiftInstructions_PreReg.end()) {
                             llvm::SmallVector<llvm::Value*> args;
                             args.push_back(getI64(DEFAULT_OUTPUT_REGISTER));
                             for (auto& old_arg : call->args()) {
@@ -575,9 +610,9 @@ class RegisterAllocator {
         spillArgsToStack(func);
 
         auto frameDestroys = allocaStackForEveryInst(func);
+        handlePhis(func);
         loadSpilledOperands(func);
         handleReturns(func, frameDestroys);
-        handlePhis(func);
         transformInstructions(func);
         updateStackSize(func, frameState.spillInit);
         // cleanUpLoadsAfterStores(func); // TODO fix, this breaks some cases

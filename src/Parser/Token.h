@@ -60,10 +60,14 @@ inline std::string_view tokenTypeToSymbol(const TokenType type) {
         return "(";
     case TokenType::Right_Parenthesis:
         return ")";
-    case TokenType::Left_Brace:
+    case TokenType::Left_Bracket:
         return "[";
-    case TokenType::Right_Brace:
+    case TokenType::Right_Bracket:
         return "]";
+    case TokenType::Left_Brace:
+        return "{";
+    case TokenType::Right_Brace:
+        return "}";
     case TokenType::Assignment:
         return "=";
     case TokenType::And_Bit:

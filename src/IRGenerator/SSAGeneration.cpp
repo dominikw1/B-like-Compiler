@@ -49,6 +49,23 @@ class SSAGenerator {
     llvm::BasicBlock* currBlock = nullptr;
     std::unordered_set<std::string_view> undecidedFunctionReturnTypes{};
     ValueTracker valueTracker{*context};
+    std::vector<std::unordered_map<std::string_view, ValueTracker::VarId>> scopeStack;
+    ValueTracker::VarId nextVarId = 1;
+
+    ValueTracker::VarId declareVar(std::string_view name) {
+        ValueTracker::VarId id = nextVarId++;
+        scopeStack.back()[name] = id;
+        return id;
+    }
+
+    ValueTracker::VarId lookupVar(std::string_view name) const {
+        for (auto it = scopeStack.rbegin(); it != scopeStack.rend(); ++it) {
+            if (auto found = it->find(name); found != it->end()) {
+                return found->second;
+            }
+        }
+        throw std::runtime_error(std::format("Variable {} not found in IR generation scope", name));
+    }
 
     struct SizespecInfo {
         llvm::Value* pointerRes;
@@ -68,7 +85,7 @@ class SSAGenerator {
     SizespecInfo handleSizespec(llvm::Value* arrayPointer, const AST::BinaryOperator& sizespec) {
         assert(sizespec.operand2->getType() == AST::ExpressionType::Value);
         std::uint16_t sizespecSize = static_cast<const AST::Value&>(*sizespec.operand2).val;
-        llvm::Value* scalee = generateExpression(*sizespec.operand1);
+        llvm::Value* scalee = castToInt64(generateExpression(*sizespec.operand1));
         llvm::Type* type = [sizespecSize, &context = *context]() {
             switch (sizespecSize) {
             case 1:
@@ -126,7 +143,7 @@ class SSAGenerator {
         case TokenType::Larger_Equal:
             return builder.CreateICmpSGE(expLeft, expRight);
         case TokenType::Smaller_Equal:
-            return builder.CreateICmpSGE(expLeft, expRight);
+            return builder.CreateICmpSLE(expLeft, expRight);
         case TokenType::Plus:
             return builder.CreateAdd(expLeft, expRight);
         case TokenType::Minus:
@@ -166,22 +183,21 @@ class SSAGenerator {
         assert(unOp.operand->getType() == AST::ExpressionType::Name ||
                unOp.operand->getType() == AST::ExpressionType::ArrayIndexing);
         if (unOp.operand->getType() == AST::ExpressionType::Name) {
-            llvm::Value* val =
-                valueTracker.readVariable(static_cast<const AST::Name&>(*unOp.operand).literal,
-                                          static_cast<const AST::Name&>(*unOp.operand).isAlloca, currBlock);
+            const auto& nameNode = static_cast<const AST::Name&>(*unOp.operand);
+            llvm::Value* val = valueTracker.readVariable(lookupVar(nameNode.literal), nameNode.isAlloca, currBlock);
             if (val->getType()->isIntegerTy()) {
                 val = builder.CreateIntToPtr(val, llvm::PointerType::get(*context, 0));
             }
-            return builder.CreateGEP(val->getType(), val, {});
+            return val;
         } else {
             const auto& arrayIndexing = static_cast<const AST::ArrayIndexing&>(*unOp.operand);
             auto* arrayPointer = generateExpression(*arrayIndexing.array);
             if (arrayPointer->getType()->isIntegerTy()) {
-                arrayPointer = builder.CreateIntToPtr(arrayPointer, llvm::PointerType::get(*context, 0));
+                arrayPointer = builder.CreateIntToPtr(castToInt64(arrayPointer), llvm::PointerType::get(*context, 0));
             }
             if (!isSizespec(arrayIndexing)) {
-                llvm::Value* index = generateExpression(*arrayIndexing.index);
-                return builder.CreateGEP(index->getType(), arrayPointer, {index});
+                llvm::Value* index = castToInt64(generateExpression(*arrayIndexing.index));
+                return builder.CreateGEP(llvm::Type::getInt64Ty(*context), arrayPointer, {index});
             } else {
                 auto ssInfo =
                     handleSizespec(arrayPointer, static_cast<const AST::BinaryOperator&>(*arrayIndexing.index));
@@ -198,12 +214,12 @@ class SSAGenerator {
             break;
         }
         // normals
-        llvm::Value* inner = generateExpression(*unOp.operand);
+        llvm::Value* inner = castToInt64(generateExpression(*unOp.operand));
         switch (unOp.type) {
         case TokenType::Minus:
-            return builder.CreateNeg(castToInt64(inner));
+            return builder.CreateNeg(inner);
         case TokenType::Tilde:
-            return builder.CreateNot(castToInt64(inner));
+            return builder.CreateNot(inner);
         case TokenType::Exclamation_Mark:
             return builder.CreateICmpEQ(inner, fromInt(0, inner->getType()));
         default:
@@ -221,18 +237,12 @@ class SSAGenerator {
             while (argNode) {
                 if (argNode->getType() == AST::ExpressionType::CommaList) {
                     const auto& list = static_cast<const AST::CommaList&>(*argNode);
-                    auto* expr = generateExpression(*list.left);
-                    if (expr->getType()->isPointerTy()) {
-                        expr = builder.CreatePtrToInt(expr, llvm::Type::getInt64Ty(*context));
-                    }
-                    args.push_back(expr);
+                    auto* argExpr = castToInt64(generateExpression(*list.left));
+                    args.push_back(argExpr);
                     argNode = list.right.get();
                 } else {
-                    auto* expr = generateExpression(*argNode);
-                    if (expr->getType()->isPointerTy()) {
-                        expr = builder.CreatePtrToInt(expr, llvm::Type::getInt64Ty(*context));
-                    }
-                    args.push_back(expr);
+                    auto* argExpr = castToInt64(generateExpression(*argNode));
+                    args.push_back(argExpr);
                     break;
                 }
             }
@@ -319,36 +329,37 @@ class SSAGenerator {
     }
 
     llvm::Value* generateAssignment(const AST::AssignmentExpr& assExpr) {
-        llvm::Value* rightSide = generateExpression(*assExpr.right);
+        llvm::Value* rightSide = castToInt64(generateExpression(*assExpr.right));
         if (assExpr.left->getType() != AST::ExpressionType::Name) {
             const auto& arrayIndexing = static_cast<const AST::ArrayIndexing&>(*assExpr.left);
 
             auto* arrayPointer = generateExpression(*arrayIndexing.array);
             if (arrayPointer->getType()->isIntegerTy()) {
-                arrayPointer = builder.CreateIntToPtr(arrayPointer, llvm::PointerType::get(*context, 0));
+                arrayPointer = builder.CreateIntToPtr(castToInt64(arrayPointer), llvm::PointerType::get(*context, 0));
             }
 
             llvm::Value* pointerToAssignTo = nullptr;
             if (!isSizespec(arrayIndexing)) {
-                llvm::Value* index = generateExpression(*arrayIndexing.index);
+                llvm::Value* index = castToInt64(generateExpression(*arrayIndexing.index));
                 pointerToAssignTo = builder.CreateGEP(llvm::Type::getInt64Ty(*context), arrayPointer, {index});
                 builder.CreateStore(rightSide, pointerToAssignTo);
             } else {
                 const auto& binop = static_cast<const AST::BinaryOperator&>(*arrayIndexing.index);
                 auto ssInfo = handleSizespec(arrayPointer, binop);
                 pointerToAssignTo = ssInfo.pointerRes;
-                auto* truncatedRightSide = builder.CreateTrunc(rightSide, ssInfo.pointerType);
+                auto* truncatedRightSide = (ssInfo.pointerType == rightSide->getType())
+                                               ? rightSide
+                                               : builder.CreateTrunc(rightSide, ssInfo.pointerType);
                 builder.CreateStore(truncatedRightSide, pointerToAssignTo);
             }
         } else {
-            std::string_view assignedVar = static_cast<const AST::Name&>(*assExpr.left).literal;
-            // this variable has to have been declared already
-            llvm::Value* currVal = valueTracker.readVariable(
-                assignedVar, static_cast<const AST::Name&>(*assExpr.left).isAlloca, currBlock);
-            if (static_cast<const AST::Name&>(*assExpr.left).isAlloca) {
+            const auto& nameNode = static_cast<const AST::Name&>(*assExpr.left);
+            ValueTracker::VarId varId = lookupVar(nameNode.literal);
+            if (nameNode.isAlloca) {
+                llvm::Value* currVal = valueTracker.readVariable(varId, true, currBlock);
                 builder.CreateStore(rightSide, currVal);
             } else {
-                valueTracker.writeVariable(assignedVar, currBlock, rightSide);
+                valueTracker.writeVariable(varId, currBlock, rightSide);
             }
         }
         return rightSide;
@@ -358,13 +369,14 @@ class SSAGenerator {
         assert(decl.modifyer);
         assert(decl.left->getType() == AST::ExpressionType::Name);
         std::string_view name = static_cast<const AST::Name&>(*decl.left).literal;
-        auto* rightSide = generateExpression(*decl.right);
+        auto* rightSide = castToInt64(generateExpression(*decl.right));
+        ValueTracker::VarId varId = declareVar(name);
         if (decl.modifyer.value().type == TokenType::Auto) {
             auto* alloca = createAlloca(llvm::Type::getInt64Ty(*context));
             builder.CreateStore(rightSide, alloca);
-            valueTracker.writeVariable(name, currBlock, alloca);
+            valueTracker.writeVariable(varId, currBlock, alloca);
         } else {
-            valueTracker.writeVariable(name, currBlock, rightSide);
+            valueTracker.writeVariable(varId, currBlock, rightSide);
         }
         return rightSide;
     }
@@ -421,9 +433,9 @@ class SSAGenerator {
         case AST::ExpressionType::FunctionCall:
             return codegenFunctionCall(static_cast<const AST::FunctionCall&>(expr));
         case AST::ExpressionType::Name: {
-            llvm::Value* val = valueTracker.readVariable(static_cast<const AST::Name&>(expr).literal,
-                                                         static_cast<const AST::Name&>(expr).isAlloca, currBlock);
-            if (static_cast<const AST::Name&>(expr).isAlloca) {
+            const auto& nameNode = static_cast<const AST::Name&>(expr);
+            llvm::Value* val = valueTracker.readVariable(lookupVar(nameNode.literal), nameNode.isAlloca, currBlock);
+            if (nameNode.isAlloca) {
                 return builder.CreateLoad(llvm::Type::getInt64Ty(*context), val);
             }
             return val;
@@ -434,11 +446,11 @@ class SSAGenerator {
             const auto& arrayIndexing = static_cast<const AST::ArrayIndexing&>(expr);
             auto* arrayPointer = generateExpression(*arrayIndexing.array);
             if (arrayPointer->getType()->isIntegerTy()) {
-                arrayPointer = builder.CreateIntToPtr(arrayPointer, llvm::PointerType::get(*context, 0));
+                arrayPointer = builder.CreateIntToPtr(castToInt64(arrayPointer), llvm::PointerType::get(*context, 0));
             }
 
             if (!isSizespec(arrayIndexing)) {
-                llvm::Value* index = generateExpression(*arrayIndexing.index);
+                llvm::Value* index = castToInt64(generateExpression(*arrayIndexing.index));
                 auto* ptr = builder.CreateGEP(llvm::Type::getInt64Ty(*context), arrayPointer, {index});
                 return builder.CreateLoad(llvm::Type::getInt64Ty(*context), ptr);
             } else {
@@ -503,7 +515,6 @@ class SSAGenerator {
                 builder.CreateBr(postIfBlock);
             else
                 elseHadTerminator = true;
-            valueTracker.sealBlock(elseBranchBlock);
         }
 
         if (llvm::pred_size(postIfBlock) == 0 || (thenHadTerminator && elseHadTerminator)) {
@@ -521,8 +532,7 @@ class SSAGenerator {
         case AST::ExpressionType::Return: {
             const AST::Return& returnStatement = static_cast<const AST::Return&>(statement);
             if (returnStatement.what) {
-                builder.CreateRet(createSextIfNecessary(generateExpression(*returnStatement.what.value()),
-                                                        llvm::Type::getInt64Ty(*context)));
+                builder.CreateRet(castToInt64(generateExpression(*returnStatement.what.value())));
             } else {
                 builder.CreateRet(llvm::ConstantInt::get(llvm::Type::getInt64Ty(*context), 0));
             }
@@ -530,7 +540,9 @@ class SSAGenerator {
         }
         case AST::ExpressionType::ExpressionStatement: {
             const AST::ExpressionStatement& exprSt = static_cast<const AST::ExpressionStatement&>(statement);
-            generateExpression(*exprSt.expression);
+            if (exprSt.expression) {
+                generateExpression(*exprSt.expression);
+            }
             return true;
         }
         case AST::ExpressionType::Assignment:
@@ -542,11 +554,14 @@ class SSAGenerator {
             generateWhile(static_cast<const AST::While&>(statement));
             return true;
         case AST::ExpressionType::Scope: {
-            for (auto& statement : static_cast<const AST::Scope&>(statement).scoped) {
-                if (!generateStatement(static_cast<const AST::Statement&>(*statement))) {
-                    break; // return false?
+            scopeStack.emplace_back();
+            for (auto& innerStmt : static_cast<const AST::Scope&>(statement).scoped) {
+                if (!generateStatement(static_cast<const AST::Statement&>(*innerStmt))) {
+                    scopeStack.pop_back();
+                    return false;
                 }
             }
+            scopeStack.pop_back();
             return true;
         }
         default:
@@ -566,11 +581,15 @@ class SSAGenerator {
 
         currFunc = dyn_cast<llvm::Function>(funcCallee.getCallee());
         currBlock = llvm::BasicBlock::Create(*context, "entry", currFunc);
+        valueTracker.reset();
+        scopeStack.clear();
+        scopeStack.emplace_back();
         valueTracker.sealBlock(currBlock);
 
         auto argIt = currFunc->arg_begin();
         for (size_t i = 0; i < numParams; ++i) {
-            valueTracker.writeVariable(paramNames.at(i), currBlock, argIt);
+            ValueTracker::VarId paramId = declareVar(paramNames.at(i));
+            valueTracker.writeVariable(paramId, currBlock, argIt);
             (argIt++)->setName(paramNames.at(i));
         }
 
